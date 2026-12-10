@@ -1409,6 +1409,11 @@
       fileBytes: null,
       rasterUrl: null,
       lastSvg: "",
+      lastSvgUrl: null,
+      lastResult: null,
+      lastError: null,
+      imageWidth: null,
+      imageHeight: null,
       lastFileName: "output.svg",
       customPalette: null,
       scale: 1,
@@ -1431,6 +1436,7 @@
     };
 
     const el = (id) => document.getElementById(id);
+    let healthReady = Promise.resolve();
 
     function syncThemeBtn() {
       const root = document.documentElement;
@@ -1561,7 +1567,7 @@
       } catch {
         state.apiOnline = false;
       }
-      startWorker();
+      if (!state.worker) startWorker();
       updateEngineLabel();
     }
 
@@ -1649,13 +1655,15 @@
     }
 
     async function vectorizeFile() {
-      if (!state.file || !state.fileBytes) return;
+      if (!state.file || !state.fileBytes) return null;
+      await healthReady;
       if (state.busy && !state.apiOnline) {
         startWorker();
       }
       const seq = ++state.traceSeq;
       const prevDims = el("svgDims").textContent;
       state.busy = true;
+      state.lastError = null;
       el("runBtn").disabled = true;
       el("runBtn").textContent = "Tracing…";
       el("svgDims").textContent = "Tracing…";
@@ -1673,6 +1681,7 @@
       const loadTimer = setInterval(updateLoadText, 100);
 
       let completed = false;
+      let result = null;
       try {
         const opts = readOptions();
         let data;
@@ -1688,12 +1697,24 @@
           data = await runWorkerOp("vectorize", opts);
         }
 
+        if (seq !== state.traceSeq) {
+          state.lastError = "Superseded by a newer run.";
+          return null;
+        }
+
         const doc = data.document;
         state.lastSvg = doc.svg;
+        state.lastResult = data;
         el("svgLayer").innerHTML = doc.svg;
         const catLabel = data.detected_category ? ` · ${data.detected_category.replace(/_/g, " ")}` : "";
         el("svgDims").textContent = `${doc.width}×${doc.height}${catLabel}`;
+        state.imageWidth = doc.width;
+        state.imageHeight = doc.height;
         completed = true;
+        result = data;
+
+        if (state.lastSvgUrl) URL.revokeObjectURL(state.lastSvgUrl);
+        state.lastSvgUrl = URL.createObjectURL(new Blob([doc.svg], { type: "image/svg+xml;charset=utf-8" }));
 
         const segs = doc.layers.reduce(
           (acc, l) => acc + l.paths.reduce((s, p) => s + p.segment_count, 0),
@@ -1721,8 +1742,13 @@
           sw.appendChild(item);
         });
       } catch (err) {
-        if (err && /Superseded/.test(err.message)) return;
-        el("svgCode").textContent = "Error: " + err.message;
+        const message = err && err.message ? err.message : String(err);
+        if (/Superseded/.test(message)) {
+          state.lastError = "Superseded by a newer run.";
+          return null;
+        }
+        state.lastError = message;
+        el("svgCode").textContent = "Error: " + message;
         el("copyBtn").disabled = true;
       } finally {
         clearInterval(loadTimer);
@@ -1736,6 +1762,31 @@
           el("runBtn").textContent = "Run";
         }
       }
+      return result;
+    }
+
+    async function computePalettes(counts) {
+      if (!state.file || !state.fileBytes) {
+        throw new Error("Load an image first.");
+      }
+      const wanted = Array.isArray(counts) && counts.length ? counts : [2, 4, 8, 12, 16];
+      if (state.apiOnline) {
+        const bytes = state.fileBytes;
+        let bin = "";
+        const chunk = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunk) {
+          bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+        }
+        const res = await fetch("/v1/palettes", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ image_base64: btoa(bin), counts: wanted }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Failed to generate palettes");
+        return data.palettes;
+      }
+      return runWorkerOp("palettes", wanted);
     }
 
     async function loadPaletteCandidates() {
@@ -1743,26 +1794,7 @@
       el("palBtn").disabled = true;
       el("palBtn").textContent = "Sampling…";
       try {
-        let palettes;
-        if (state.apiOnline) {
-          const bytes = state.fileBytes;
-          let bin = "";
-          const chunk = 0x8000;
-          for (let i = 0; i < bytes.length; i += chunk) {
-            bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
-          }
-          const res = await fetch("/v1/palettes", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ image_base64: btoa(bin), counts: [2, 4, 8, 12, 16] }),
-          });
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || "Failed to generate palettes");
-          palettes = data.palettes;
-        } else {
-          palettes = await runWorkerOp("palettes", [2, 4, 8, 12, 16]);
-        }
-
+        const palettes = await computePalettes([2, 4, 8, 12, 16]);
         const row = el("candRow");
         row.innerHTML = "";
         palettes.forEach((pal) => {
@@ -1793,11 +1825,13 @@
       }
     }
 
-    async function setFile(file) {
-      if (!file) return;
+    async function setFile(file, autoRun = true) {
+      if (!file) return null;
       state.file = file;
       state.fileBytes = new Uint8Array(await file.arrayBuffer());
       state.customPalette = null;
+      state.imageWidth = null;
+      state.imageHeight = null;
       el("clearCustomPalBtn").disabled = true;
       el("candRow").innerHTML = "";
       state.lastFileName = (file.name || "image").replace(/\.[^.]+$/, "") + ".svg";
@@ -1807,6 +1841,8 @@
       state.rasterUrl = URL.createObjectURL(file);
       const img = new Image();
       img.onload = () => {
+        state.imageWidth = img.naturalWidth;
+        state.imageHeight = img.naturalHeight;
         el("rasterDims").textContent = `${img.naturalWidth}×${img.naturalHeight} px`;
       };
       img.src = state.rasterUrl;
@@ -1815,7 +1851,7 @@
       el("runBtn").disabled = false;
       el("palBtn").disabled = false;
       resetView();
-      vectorizeFile();
+      return autoRun ? vectorizeFile() : null;
     }
 
     const dz = el("dropzone");
@@ -1948,8 +1984,13 @@
     syncRanges();
 
     const presetButtons = ["presetClipart", "presetGradient", "presetPhoto", "presetLine"];
-    function applyPreset(activeId, p) {
-      presetButtons.forEach((id) => el(id).classList.toggle("active", id === activeId));
+    const STUDIO_PRESETS = {
+      clipart: { model: "clipart", algo: "overlap", overlap: 2, tol: 18, minArea: 5, deAa: "smart", noise: "off", grad: "off", mrf: true },
+      gradient: { model: "photo", algo: "overlap", overlap: 2, tol: 22, minArea: 4, deAa: "off", noise: "off", grad: "on", mrf: true },
+      photo: { model: "photo", algo: "overlap", overlap: 2, tol: 8, minArea: 4, deAa: "off", noise: "off", grad: "off", mrf: true },
+      line: { model: "drawing", algo: "overlap", overlap: 3, tol: 20, minArea: 5, deAa: "smart", noise: "off", grad: "off", mrf: true },
+    };
+    function applyPresetControls(p) {
       el("modelSel").value = p.model;
       el("algoSel").value = p.algo;
       el("overlapRange").value = p.overlap;
@@ -1960,12 +2001,16 @@
       el("gradSel").value = p.grad;
       el("mrfChk").checked = p.mrf;
       syncRanges();
+    }
+    function applyPreset(activeId, p) {
+      presetButtons.forEach((id) => el(id).classList.toggle("active", id === activeId));
+      applyPresetControls(p);
       if (state.file) vectorizeFile();
     }
-    el("presetClipart").addEventListener("click", () => applyPreset("presetClipart", { model: "clipart", algo: "overlap", overlap: 2, tol: 18, minArea: 5, deAa: "smart", noise: "off", grad: "off", mrf: true }));
-    el("presetGradient").addEventListener("click", () => applyPreset("presetGradient", { model: "photo", algo: "overlap", overlap: 2, tol: 22, minArea: 4, deAa: "off", noise: "off", grad: "on", mrf: true }));
-    el("presetPhoto").addEventListener("click", () => applyPreset("presetPhoto", { model: "photo", algo: "overlap", overlap: 2, tol: 8, minArea: 4, deAa: "off", noise: "off", grad: "off", mrf: true }));
-    el("presetLine").addEventListener("click", () => applyPreset("presetLine", { model: "drawing", algo: "overlap", overlap: 3, tol: 20, minArea: 5, deAa: "smart", noise: "off", grad: "off", mrf: true }));
+    el("presetClipart").addEventListener("click", () => applyPreset("presetClipart", STUDIO_PRESETS.clipart));
+    el("presetGradient").addEventListener("click", () => applyPreset("presetGradient", STUDIO_PRESETS.gradient));
+    el("presetPhoto").addEventListener("click", () => applyPreset("presetPhoto", STUDIO_PRESETS.photo));
+    el("presetLine").addEventListener("click", () => applyPreset("presetLine", STUDIO_PRESETS.line));
 
     document.querySelectorAll("aside select, aside input").forEach((inp) => {
       inp.addEventListener("change", () => {
@@ -1974,11 +2019,570 @@
       });
     });
 
+    /* ---------- Agent tools (WebMCP) ---------- */
+
+    const AGENT_PRESETS = ["clipart", "gradient", "photo", "line"];
+    const AGENT_MODELS = ["clipart", "photo", "sketch", "drawing"];
+    const AGENT_ALGORITHMS = [
+      "overlap", "merge", "no_overlap", "single", "stroked_single", "border", "contour", "centerline",
+    ];
+    const AGENT_DEANTIALIASING = ["smart", "off", "min", "low", "mid", "high", "max"];
+    const AGENT_NOISE = ["off", "low", "high"];
+    const AGENT_GRADIENT_FIT = ["auto", "on", "off"];
+    const AGENT_MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+    const AGENT_SVG_INLINE_LIMIT = 250000;
+    const AGENT_SVG_FULL_LIMIT = 1000000;
+    let agentToolsRegistered = false;
+    let agentQueue = Promise.resolve();
+
+    function agentRecord(input) {
+      return input && typeof input === "object" && !Array.isArray(input) ? input : {};
+    }
+
+    function agentFail(error) {
+      return { ok: false, error: error && error.message ? error.message : String(error) };
+    }
+
+    function agentEnum(value, name, allowed) {
+      if (typeof value !== "string" || !allowed.includes(value)) {
+        throw new Error(`${name} must be one of ${allowed.join(", ")}.`);
+      }
+      return value;
+    }
+
+    function agentInteger(value, name, min, max) {
+      if (!Number.isInteger(value) || value < min || value > max) {
+        throw new Error(`${name} must be an integer from ${min} to ${max}.`);
+      }
+      return value;
+    }
+
+    function agentBoolean(value, name) {
+      if (typeof value !== "boolean") {
+        throw new Error(`${name} must be true or false.`);
+      }
+      return value;
+    }
+
+    function agentSettingsFrom(input) {
+      const raw = agentRecord(input);
+      const settings = {};
+      if (raw.preset !== undefined) settings.preset = agentEnum(raw.preset, "preset", AGENT_PRESETS);
+      if (raw.model !== undefined) settings.model = agentEnum(raw.model, "model", AGENT_MODELS);
+      if (raw.algorithm !== undefined) {
+        settings.algorithm = agentEnum(raw.algorithm, "algorithm", AGENT_ALGORITHMS);
+      }
+      if (raw.deantialiasing !== undefined) {
+        settings.deantialiasing = agentEnum(raw.deantialiasing, "deantialiasing", AGENT_DEANTIALIASING);
+      }
+      if (raw.noise_reduction !== undefined) {
+        settings.noise_reduction = agentEnum(raw.noise_reduction, "noise_reduction", AGENT_NOISE);
+      }
+      if (raw.gradient_fit !== undefined) {
+        settings.gradient_fit = agentEnum(raw.gradient_fit, "gradient_fit", AGENT_GRADIENT_FIT);
+      }
+      if (raw.tolerance !== undefined) settings.tolerance = agentInteger(raw.tolerance, "tolerance", 0, 90);
+      if (raw.min_area !== undefined) settings.min_area = agentInteger(raw.min_area, "min_area", 0, 500);
+      if (raw.roundness !== undefined) settings.roundness = agentInteger(raw.roundness, "roundness", 0, 5);
+      if (raw.overlap_px !== undefined) settings.overlap_px = agentInteger(raw.overlap_px, "overlap_px", 0, 5);
+      if (raw.target_max_bytes !== undefined) {
+        settings.target_max_bytes = agentInteger(raw.target_max_bytes, "target_max_bytes", 0, 50000000);
+      }
+      if (raw.remove_background !== undefined) {
+        settings.remove_background = agentBoolean(raw.remove_background, "remove_background");
+      }
+      if (raw.circle_detection !== undefined) {
+        settings.circle_detection = agentBoolean(raw.circle_detection, "circle_detection");
+      }
+      if (raw.mrf_denoise !== undefined) {
+        settings.mrf_denoise = agentBoolean(raw.mrf_denoise, "mrf_denoise");
+      }
+      if (raw.accent_recovery !== undefined) {
+        settings.accent_recovery = agentBoolean(raw.accent_recovery, "accent_recovery");
+      }
+      if (raw.debug_xray !== undefined) settings.debug_xray = agentBoolean(raw.debug_xray, "debug_xray");
+      if (raw.standalone_xml !== undefined) {
+        settings.standalone_xml = agentBoolean(raw.standalone_xml, "standalone_xml");
+      }
+      return settings;
+    }
+
+    function applyAgentSettings(input) {
+      const settings = agentSettingsFrom(input);
+      if (settings.preset) {
+        const active = "preset" + settings.preset.charAt(0).toUpperCase() + settings.preset.slice(1);
+        presetButtons.forEach((id) => el(id).classList.toggle("active", id === active));
+        applyPresetControls(STUDIO_PRESETS[settings.preset]);
+      } else if (Object.keys(settings).length) {
+        presetButtons.forEach((id) => el(id).classList.remove("active"));
+      }
+      if (settings.model !== undefined) el("modelSel").value = settings.model;
+      if (settings.algorithm !== undefined) el("algoSel").value = settings.algorithm;
+      if (settings.overlap_px !== undefined) el("overlapRange").value = settings.overlap_px;
+      if (settings.roundness !== undefined) el("roundnessRange").value = settings.roundness;
+      if (settings.tolerance !== undefined) el("tolRange").value = settings.tolerance;
+      if (settings.min_area !== undefined) el("minAreaNum").value = settings.min_area;
+      if (settings.deantialiasing !== undefined) el("deAaSel").value = settings.deantialiasing;
+      if (settings.noise_reduction !== undefined) el("noiseSel").value = settings.noise_reduction;
+      if (settings.gradient_fit !== undefined) el("gradSel").value = settings.gradient_fit;
+      if (settings.target_max_bytes !== undefined) el("budgetNum").value = settings.target_max_bytes || "";
+      if (settings.remove_background !== undefined) el("rmBgChk").checked = settings.remove_background;
+      if (settings.circle_detection !== undefined) el("circleChk").checked = settings.circle_detection;
+      if (settings.mrf_denoise !== undefined) el("mrfChk").checked = settings.mrf_denoise;
+      if (settings.accent_recovery !== undefined) el("accentChk").checked = settings.accent_recovery;
+      if (settings.debug_xray !== undefined) el("xrayChk").checked = settings.debug_xray;
+      if (settings.standalone_xml !== undefined) el("xmlChk").checked = settings.standalone_xml;
+      syncRanges();
+      return settings;
+    }
+
+    function currentAgentSettings() {
+      const budget = parseInt(el("budgetNum").value, 10);
+      return {
+        model: el("modelSel").value,
+        algorithm: el("algoSel").value,
+        overlap_px: parseInt(el("overlapRange").value, 10),
+        roundness: parseInt(el("roundnessRange").value, 10),
+        tolerance: parseInt(el("tolRange").value, 10),
+        min_area: parseFloat(el("minAreaNum").value) || 0,
+        deantialiasing: el("deAaSel").value,
+        noise_reduction: el("noiseSel").value,
+        gradient_fit: el("gradSel").value,
+        target_max_bytes: budget > 0 ? budget : 0,
+        remove_background: el("rmBgChk").checked,
+        circle_detection: el("circleChk").checked,
+        emit_circle_primitives: el("emitCircleChk").checked,
+        mrf_denoise: el("mrfChk").checked,
+        accent_recovery: el("accentChk").checked,
+        paint_by_numbers: el("pbnChk").checked,
+        debug_xray: el("xrayChk").checked,
+        standalone_xml: el("xmlChk").checked,
+        custom_palette: state.customPalette ? state.customPalette.slice() : null,
+      };
+    }
+
+    function summarizeResult(data) {
+      const doc = data.document || {};
+      const layers = Array.isArray(doc.layers) ? doc.layers : [];
+      let pathCount = 0;
+      let segmentCount = 0;
+      for (const layer of layers) {
+        for (const path of layer.paths || []) {
+          pathCount += 1;
+          segmentCount += path.segment_count || 0;
+        }
+      }
+      const colors = Array.isArray(data.colors) ? data.colors : [];
+      return {
+        width: doc.width,
+        height: doc.height,
+        detected_category: data.detected_category || null,
+        elapsed_ms: Math.round(((data.timings && data.timings.total_ms) || 0) * 10) / 10,
+        svg_bytes: doc.svg ? doc.svg.length : 0,
+        color_count: colors.length,
+        palette: colors.map((c) => ({
+          fill: c.fill,
+          area_pct: Math.round((c.area_pct || 0) * 10) / 10,
+        })),
+        layer_count: layers.length,
+        path_count: pathCount,
+        segment_count: segmentCount,
+        engine: state.apiOnline ? "native" : "wasm",
+        svg_url: state.lastSvgUrl,
+      };
+    }
+
+    function agentImageName(url, mime) {
+      if (!url.startsWith("data:") && !url.startsWith("blob:")) {
+        try {
+          const base = decodeURIComponent(new URL(url).pathname.split("/").pop() || "");
+          if (base) return base;
+        } catch (e) {
+          // Fall through to a generated name.
+        }
+      }
+      const ext = (mime.split("/")[1] || "png").replace("jpeg", "jpg").replace(/[^a-z0-9]/gi, "");
+      return "agent-image." + (ext || "png");
+    }
+
+    async function loadAgentImage(url, signal) {
+      if (typeof url !== "string" || !url) {
+        throw new Error("image_url must be a non-empty string.");
+      }
+      if (!/^(https?:|data:|blob:)/i.test(url)) {
+        throw new Error("image_url must be an http(s), data:, or blob: URL.");
+      }
+      let res;
+      try {
+        res = await fetch(url, { mode: "cors", cache: "no-store", signal });
+      } catch (error) {
+        if (error && error.name === "AbortError") throw new Error("The run was cancelled.");
+        throw new Error("Could not fetch the image. Check the URL and that the server allows CORS (Access-Control-Allow-Origin).");
+      }
+      if (!res.ok) {
+        throw new Error(`Fetching the image failed with HTTP ${res.status}.`);
+      }
+      const blob = await res.blob();
+      if (!blob.size) throw new Error("The image URL returned no data.");
+      if (blob.size > AGENT_MAX_IMAGE_BYTES) {
+        throw new Error(`The image is ${(blob.size / 1048576).toFixed(1)} MB. The limit is 20 MB.`);
+      }
+      const type = (blob.type || "").toLowerCase();
+      const looksImage = type.startsWith("image/") || /\.(png|jpe?g|webp|bmp|gif)$/i.test(url.split(/[?#]/)[0]);
+      if (!looksImage) {
+        throw new Error("That URL is not an image. Use PNG, JPEG, WebP, BMP, or GIF.");
+      }
+      const name = agentImageName(url, type);
+      return new File([blob], name, { type: type || "image/png" });
+    }
+
+    function queueAgentRun(task) {
+      const run = agentQueue.then(task, task);
+      agentQueue = run.then(() => undefined, () => undefined);
+      return run;
+    }
+
+    async function runAgentVectorize(settings, signal) {
+      if (signal && signal.aborted) throw new Error("The run was cancelled.");
+      applyAgentSettings(settings);
+      if (!state.file) throw new Error("No image loaded. Call vectorize_image first.");
+      const data = await vectorizeFile();
+      if (!data) {
+        throw new Error(state.lastError || "Vectorization failed.");
+      }
+      return data;
+    }
+
+    function agentVectorizeResponse(data) {
+      const svg = data.document.svg;
+      const response = {
+        ok: true,
+        image: {
+          name: state.file ? state.file.name : "image",
+          bytes: state.file ? state.file.size : 0,
+          width: state.imageWidth,
+          height: state.imageHeight,
+        },
+        settings: currentAgentSettings(),
+        result: summarizeResult(data),
+      };
+      if (svg.length <= AGENT_SVG_INLINE_LIMIT) {
+        response.svg = svg;
+      } else {
+        response.note = `The SVG is ${svg.length} bytes, so it was left out. Fetch result.svg_url or call get_svg.`;
+      }
+      return response;
+    }
+
+    function clearStudio() {
+      if (state.rasterUrl) URL.revokeObjectURL(state.rasterUrl);
+      if (state.lastSvgUrl) URL.revokeObjectURL(state.lastSvgUrl);
+      state.file = null;
+      state.fileBytes = null;
+      state.rasterUrl = null;
+      state.lastSvg = "";
+      state.lastSvgUrl = null;
+      state.lastResult = null;
+      state.lastError = null;
+      state.imageWidth = null;
+      state.imageHeight = null;
+      state.lastFileName = "output.svg";
+      state.customPalette = null;
+      state.busy = false;
+      state.traceSeq += 1;
+      el("rasterLayer").innerHTML = "";
+      el("svgLayer").innerHTML = "";
+      el("rasterDims").textContent = "-";
+      el("svgDims").textContent = "-";
+      el("svgCode").textContent = "Waiting for vectorization…";
+      el("statMs").textContent = "-";
+      el("statColors").textContent = "-";
+      el("statSegs").textContent = "-";
+      el("statBytes").textContent = "-";
+      el("swatchList").innerHTML = "";
+      el("candRow").innerHTML = "";
+      el("fileTitle").textContent = "Drop, paste, or choose an image";
+      el("fileSub").textContent = "PNG, JPEG, WebP in browser WASM";
+      el("runBtn").disabled = true;
+      el("palBtn").disabled = true;
+      el("copyBtn").disabled = true;
+      el("downloadBtn").disabled = true;
+      el("clearCustomPalBtn").disabled = true;
+    }
+
+    const SETTINGS_SCHEMA = {
+      preset: {
+        type: "string",
+        enum: AGENT_PRESETS,
+        description: "clipart for flat art, gradient for soft shading, photo for photographs, line for sketches.",
+      },
+      model: { type: "string", enum: AGENT_MODELS },
+      algorithm: { type: "string", enum: AGENT_ALGORITHMS },
+      deantialiasing: { type: "string", enum: AGENT_DEANTIALIASING },
+      noise_reduction: { type: "string", enum: AGENT_NOISE },
+      gradient_fit: { type: "string", enum: AGENT_GRADIENT_FIT },
+      tolerance: { type: "integer", minimum: 0, maximum: 90, description: "Color merge tolerance. Higher merges more colors." },
+      min_area: { type: "integer", minimum: 0, maximum: 500, description: "Drop regions smaller than this many pixels." },
+      roundness: { type: "integer", minimum: 0, maximum: 5, description: "0 is sharp polygons, 5 is the smoothest curves." },
+      overlap_px: { type: "integer", minimum: 0, maximum: 5 },
+      target_max_bytes: { type: "integer", minimum: 0, maximum: 50000000, description: "Optional SVG byte budget. 0 means no budget." },
+      remove_background: { type: "boolean" },
+      circle_detection: { type: "boolean" },
+      mrf_denoise: { type: "boolean" },
+      accent_recovery: { type: "boolean" },
+      debug_xray: { type: "boolean" },
+      standalone_xml: { type: "boolean" },
+    };
+
+    const AGENT_TOOLS = [
+      {
+        name: "vectorize_image",
+        title: "Vectorize an image",
+        description:
+          "Load an image into Rustorizer Studio and trace it into editable SVG on this device. Accepts an http(s), data:, or blob: URL; remote images must allow CORS. Uses the Native API when the page is served by rustorizer, otherwise the browser WebAssembly engine. Returns the palette, size, detected category, path counts, timing, a blob URL for the SVG, and the SVG markup when it is under 250 KB.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            image_url: {
+              type: "string",
+              description: "http(s), data:, or blob: URL of a PNG, JPEG, WebP, BMP, or GIF image. Remote servers must allow CORS.",
+            },
+            ...SETTINGS_SCHEMA,
+          },
+          required: ["image_url"],
+          additionalProperties: false,
+        },
+        annotations: { readOnlyHint: false },
+        execute: async (input, context) => {
+          try {
+            const raw = agentRecord(input);
+            const settings = agentSettingsFrom(raw);
+            if (typeof raw.image_url !== "string" || !raw.image_url) {
+              throw new Error("image_url must be a non-empty string.");
+            }
+            return await queueAgentRun(async () => {
+              const file = await loadAgentImage(raw.image_url, context && context.signal);
+              await setFile(file, false);
+              const data = await runAgentVectorize(settings, context && context.signal);
+              return agentVectorizeResponse(data);
+            });
+          } catch (error) {
+            return agentFail(error);
+          }
+        },
+      },
+      {
+        name: "revectorize",
+        title: "Rerun with new settings",
+        description:
+          "Run the image already loaded in Studio again with new settings, without downloading it. Use it to compare presets or tune tolerance, roundness, and detail.",
+        inputSchema: {
+          type: "object",
+          properties: SETTINGS_SCHEMA,
+          additionalProperties: false,
+        },
+        annotations: { readOnlyHint: false },
+        execute: async (input, context) => {
+          try {
+            const settings = agentSettingsFrom(input);
+            const data = await queueAgentRun(() => runAgentVectorize(settings, context && context.signal));
+            return agentVectorizeResponse(data);
+          } catch (error) {
+            return agentFail(error);
+          }
+        },
+      },
+      {
+        name: "get_state",
+        title: "Read Studio state",
+        description:
+          "Read the current image, settings, palette, and last result without changing anything. Call this before revectorize or get_svg when you are unsure what is loaded.",
+        inputSchema: { type: "object", properties: {}, additionalProperties: false },
+        annotations: { readOnlyHint: true },
+        execute: async () => {
+          try {
+            return {
+              ok: true,
+              has_image: !!state.file,
+              image: state.file
+                ? {
+                    name: state.file.name,
+                    bytes: state.file.size,
+                    width: state.imageWidth,
+                    height: state.imageHeight,
+                  }
+                : null,
+              settings: currentAgentSettings(),
+              result: state.lastResult ? summarizeResult(state.lastResult) : null,
+              last_error: state.lastError,
+              engine: state.apiOnline ? "native" : "wasm",
+              wasm_ready: state.wasmReady,
+              agent: {
+                webmcp: agentToolsRegistered,
+                window_api: "window.rustorizer",
+                tools: AGENT_TOOLS.map((tool) => tool.name),
+              },
+            };
+          } catch (error) {
+            return agentFail(error);
+          }
+        },
+      },
+      {
+        name: "get_svg",
+        title: "Get the SVG",
+        description:
+          "Return the full SVG markup for the current result, the suggested file name, and the byte size. Large results are also available at the blob URL.",
+        inputSchema: { type: "object", properties: {}, additionalProperties: false },
+        annotations: { readOnlyHint: true },
+        execute: async () => {
+          try {
+            if (!state.lastSvg) throw new Error("No SVG yet. Call vectorize_image first.");
+            const response = {
+              ok: true,
+              name: state.lastFileName,
+              bytes: state.lastSvg.length,
+              svg_url: state.lastSvgUrl,
+            };
+            if (state.lastSvg.length <= AGENT_SVG_FULL_LIMIT) {
+              response.svg = state.lastSvg;
+            } else {
+              response.note = `The SVG is ${state.lastSvg.length} bytes, so it was left out. Fetch svg_url instead.`;
+            }
+            return response;
+          } catch (error) {
+            return agentFail(error);
+          }
+        },
+      },
+      {
+        name: "suggest_palettes",
+        title: "Suggest palettes",
+        description:
+          "Return color palettes sampled from the loaded image, one palette per requested color count. Read-only: it does not pin a palette.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            counts: {
+              type: "array",
+              items: { type: "integer", minimum: 2, maximum: 64 },
+              minItems: 1,
+              maxItems: 8,
+              description: "How many colors in each suggested palette. Defaults to 4, 8, 12, and 16.",
+            },
+          },
+          additionalProperties: false,
+        },
+        annotations: { readOnlyHint: true },
+        execute: async (input) => {
+          try {
+            const raw = agentRecord(input);
+            const counts = raw.counts === undefined ? [4, 8, 12, 16] : raw.counts;
+            if (!Array.isArray(counts) || counts.length === 0) {
+              throw new Error("counts must be a non-empty array of integers.");
+            }
+            if (counts.length > 8) throw new Error("counts can hold at most 8 values.");
+            const wanted = counts.map((n, i) => agentInteger(n, `counts[${i}]`, 2, 64));
+            const palettes = await computePalettes(wanted);
+            return { ok: true, palettes };
+          } catch (error) {
+            return agentFail(error);
+          }
+        },
+      },
+      {
+        name: "clear_image",
+        title: "Clear Studio",
+        description: "Remove the current image, result, palette, and preview from Studio.",
+        inputSchema: { type: "object", properties: {}, additionalProperties: false },
+        annotations: { readOnlyHint: false },
+        execute: async () => {
+          try {
+            clearStudio();
+            return { ok: true };
+          } catch (error) {
+            return agentFail(error);
+          }
+        },
+      },
+    ];
+
+    function registerAgentTools() {
+      const documentContext = document.modelContext;
+      const navigatorContext = navigator.modelContext;
+      const context =
+        documentContext && typeof documentContext.registerTool === "function"
+          ? documentContext
+          : navigatorContext && typeof navigatorContext.registerTool === "function"
+            ? navigatorContext
+            : null;
+
+      if (context) {
+        const controller = new AbortController();
+        const registrations = [];
+        for (const tool of AGENT_TOOLS) {
+          try {
+            const registration = context.registerTool(tool, { signal: controller.signal });
+            if (registration && typeof registration.catch === "function") {
+              registration.catch(() => {
+                // The browser can refuse a tool. The page still works.
+              });
+            }
+            registrations.push(registration);
+          } catch (e) {
+            // Ignore a refused registration.
+          }
+        }
+        if (typeof context.waitForToolsUntil === "function") {
+          context.waitForToolsUntil(Promise.allSettled(registrations));
+        }
+        agentToolsRegistered = true;
+        return;
+      }
+
+      const legacy = documentContext || navigatorContext;
+      if (legacy && typeof legacy.provideContext === "function") {
+        try {
+          legacy.provideContext({ tools: AGENT_TOOLS });
+          agentToolsRegistered = true;
+        } catch (e) {
+          // Older preview builds can reject the context. The page still works.
+        }
+      }
+    }
+
+    function callAgentTool(name, input) {
+      const tool = AGENT_TOOLS.find((entry) => entry.name === name);
+      if (!tool) {
+        return Promise.resolve({ ok: false, error: `${name} is not available.` });
+      }
+      return tool.execute(input);
+    }
+
+    window.rustorizer = {
+      vectorize: (imageUrl, settings) =>
+        callAgentTool("vectorize_image", { ...(settings || {}), image_url: imageUrl }),
+      revectorize: (settings) => callAgentTool("revectorize", settings || {}),
+      getState: () => callAgentTool("get_state", {}),
+      getSvg: () => callAgentTool("get_svg", {}),
+      suggestPalettes: (counts) => callAgentTool("suggest_palettes", counts ? { counts } : {}),
+      clear: () => callAgentTool("clear_image", {}),
+      tools: () => AGENT_TOOLS.map((tool) => tool.name),
+      registered: () => agentToolsRegistered,
+    };
+
+    healthReady = checkHealth();
+
+    try {
+      registerAgentTools();
+    } catch (e) {
+      // WebMCP is optional. Keep the Studio working when it is unavailable.
+    }
+
     bindViewport(el("rasterVp"));
     bindViewport(el("svgVp"));
     syncThemeBtn();
     syncResponsivePanels();
-    checkHealth();
   </script>
 </body>
 

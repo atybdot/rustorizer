@@ -598,6 +598,7 @@
         <a href="#command-line">Command line</a>
         <a href="#presets">Presets</a>
         <a href="#browser-app">Browser app</a>
+        <a href="#agent-tools">Agent tools</a>
         <a href="#self-hosting">Self-hosting</a>
         <a href="#http-api">HTTP API</a>
         <a href="#how-it-works">How it works</a>
@@ -662,6 +663,7 @@
             <a href="#command-line">Command line</a>
             <a href="#presets">Presets</a>
             <a href="#browser-app">Browser app</a>
+            <a href="#agent-tools">Agent tools</a>
             <a href="#self-hosting">Self-hosting</a>
             <a href="#http-api">HTTP API</a>
             <a href="#how-it-works">How it works</a>
@@ -810,6 +812,63 @@ rustorizer logo.png clean.svg    # saves clean.svg</code></pre>
             <pre><code>rustorizer ui</code></pre>
             <p>Then open the <a href="http://127.0.0.1:8080">website</a> or the
                 <a href="http://127.0.0.1:8080/studio">Studio workbench</a>.</p>
+        </section>
+
+        <section id="agent-tools">
+            <h2>Agent tools</h2>
+            <p>Studio exposes its workbench to AI agents through <a href="https://webmachinelearning.github.io/webmcp/"
+                    target="_blank" rel="noopener noreferrer">WebMCP</a>. When the browser supports it, the page calls
+                <code>document.modelContext.registerTool</code> at load. The same tools are on
+                <code>window.rustorizer</code> for agents that can run JavaScript but do not implement WebMCP.</p>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Tool</th>
+                            <th>Purpose</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr>
+                            <td><code>vectorize_image</code></td>
+                            <td>Load an image URL and trace it into SVG</td>
+                        </tr>
+                        <tr>
+                            <td><code>revectorize</code></td>
+                            <td>Run the loaded image again with new settings</td>
+                        </tr>
+                        <tr>
+                            <td><code>get_state</code></td>
+                            <td>Read the current image, settings, palette, and result</td>
+                        </tr>
+                        <tr>
+                            <td><code>get_svg</code></td>
+                            <td>Return the current SVG markup</td>
+                        </tr>
+                        <tr>
+                            <td><code>suggest_palettes</code></td>
+                            <td>Sample color palettes without pinning one</td>
+                        </tr>
+                        <tr>
+                            <td><code>clear_image</code></td>
+                            <td>Remove the image, result, and preview</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+            <p><code>vectorize_image</code> accepts an <code>http(s)</code>, <code>data:</code>, or <code>blob:</code>
+                URL. Remote images must allow CORS. Settings include <code>preset</code> (<code>clipart</code>,
+                <code>gradient</code>, <code>photo</code>, <code>line</code>), <code>tolerance</code>,
+                <code>min_area</code>, <code>roundness</code>, <code>overlap_px</code>, <code>gradient_fit</code>,
+                <code>remove_background</code>, and <code>target_max_bytes</code>.</p>
+            <p>This works the same on <a href="https://rustorizer.devc.in/studio">the hosted Studio</a>, a static
+                deployment of <code>web/</code>, a Docker or Caddy self-host, and <code>rustorizer ui</code>. The page
+                uses the native API when <code>/health</code> answers, and the WebAssembly engine otherwise.</p>
+            <pre><code>const out = await window.rustorizer.vectorize("https://example.com/logo.png", {
+  preset: "clipart"
+});
+console.log(out.result.palette);
+const svg = await window.rustorizer.getSvg();</code></pre>
         </section>
 
         <section id="self-hosting">

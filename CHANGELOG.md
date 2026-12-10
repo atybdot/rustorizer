@@ -5,6 +5,9 @@ All notable changes to Rustorizer are documented in this file.
 ## Unreleased
 
 ### Added
+- **WebMCP agent tools in Studio (`web/studio/index.html`)**:
+  - Registers `vectorize_image`, `revectorize`, `get_state`, `get_svg`, `suggest_palettes`, and `clear_image` through `document.modelContext` when the browser supports WebMCP, with the same API on `window.rustorizer` for agents that run JavaScript.
+  - Works in both engine modes: native `/v1/*` on `rustorizer ui`, Docker, and Caddy, or the WebAssembly engine on a static host.
 - **Smart image-type classification & per-type color reduction (`engine/src/pipeline/quantize.rs`)**:
   - Automatically classifies images into `FlatGraphic`, `ScreenshotOrNoisyFlat`, `Illustration`, `SmoothGradient`, or `Photo` using spatial flatness, directional gradient coherence, and Lab peak density (when `custom_palette` and `max_colors` are unset).
   - Routes flat logos, screenshots, compressed PNGs, and illustrations through surface-aware Lab peak extraction + genuine compact-interior accent recovery instead of fixed 16-24 cluster K-means, while preserving K-means tonal palettes for smooth gradients and photos.
