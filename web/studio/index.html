@@ -2104,6 +2104,21 @@
       if (raw.standalone_xml !== undefined) {
         settings.standalone_xml = agentBoolean(raw.standalone_xml, "standalone_xml");
       }
+      if (raw.custom_palette !== undefined) {
+        if (raw.custom_palette === null) {
+          settings.custom_palette = null;
+        } else {
+          if (!Array.isArray(raw.custom_palette) || raw.custom_palette.length < 2 || raw.custom_palette.length > 64) {
+            throw new Error("custom_palette must be an array of 2 to 64 hex colors, or null to clear it.");
+          }
+          settings.custom_palette = raw.custom_palette.map((hex, i) => {
+            if (typeof hex !== "string" || !/^#[0-9a-f]{6}$/i.test(hex)) {
+              throw new Error(`custom_palette[${i}] must be a #rrggbb color.`);
+            }
+            return hex.toLowerCase();
+          });
+        }
+      }
       return settings;
     }
 
@@ -2132,6 +2147,10 @@
       if (settings.accent_recovery !== undefined) el("accentChk").checked = settings.accent_recovery;
       if (settings.debug_xray !== undefined) el("xrayChk").checked = settings.debug_xray;
       if (settings.standalone_xml !== undefined) el("xmlChk").checked = settings.standalone_xml;
+      if (settings.custom_palette !== undefined) {
+        state.customPalette = settings.custom_palette;
+        el("clearCustomPalBtn").disabled = !state.customPalette;
+      }
       syncRanges();
       return settings;
     }
@@ -2332,6 +2351,13 @@
       accent_recovery: { type: "boolean" },
       debug_xray: { type: "boolean" },
       standalone_xml: { type: "boolean" },
+      custom_palette: {
+        type: ["array", "null"],
+        items: { type: "string", pattern: "^#[0-9a-fA-F]{6}$" },
+        minItems: 2,
+        maxItems: 64,
+        description: "Pin an exact palette as #rrggbb strings, or null to clear it. Pinned colors skip automatic reduction.",
+      },
     };
 
     const AGENT_TOOLS = [
