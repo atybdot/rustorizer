@@ -148,7 +148,7 @@ const svg = await window.rustorizer.getSvg();
 
 The tools are `vectorize_image`, `revectorize`, `get_state`, `get_svg`, `suggest_palettes`, and `clear_image`.
 This works on the hosted site, a static deployment of `web/`, a Docker or Caddy self-host, and `rustorizer ui`.
-The image URL must be `http(s)`, `data:`, or `blob:`, and remote servers must allow CORS.
+The image URL must be `http(s)`, `data:`, `blob:`, or a path relative to the Studio page. Remote servers must allow CORS.
 
 ## Self-hosting
 

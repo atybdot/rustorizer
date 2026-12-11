@@ -2228,12 +2228,20 @@
       if (typeof url !== "string" || !url) {
         throw new Error("image_url must be a non-empty string.");
       }
+      let resolved = url;
       if (!/^(https?:|data:|blob:)/i.test(url)) {
-        throw new Error("image_url must be an http(s), data:, or blob: URL.");
+        try {
+          resolved = new URL(url, location.href).href;
+        } catch (e) {
+          throw new Error("image_url must be an http(s), data:, or blob: URL, or a path relative to this page.");
+        }
+      }
+      if (!/^(https?:|data:|blob:)/i.test(resolved)) {
+        throw new Error("image_url must be an http(s), data:, or blob: URL, or a path relative to this page.");
       }
       let res;
       try {
-        res = await fetch(url, { mode: "cors", cache: "no-store", signal });
+        res = await fetch(resolved, { mode: "cors", cache: "no-store", signal });
       } catch (error) {
         if (error && error.name === "AbortError") throw new Error("The run was cancelled.");
         throw new Error("Could not fetch the image. Check the URL and that the server allows CORS (Access-Control-Allow-Origin).");
@@ -2247,11 +2255,11 @@
         throw new Error(`The image is ${(blob.size / 1048576).toFixed(1)} MB. The limit is 20 MB.`);
       }
       const type = (blob.type || "").toLowerCase();
-      const looksImage = type.startsWith("image/") || /\.(png|jpe?g|webp|bmp|gif)$/i.test(url.split(/[?#]/)[0]);
+      const looksImage = type.startsWith("image/") || /\.(png|jpe?g|webp|bmp|gif)$/i.test(resolved.split(/[?#]/)[0]);
       if (!looksImage) {
         throw new Error("That URL is not an image. Use PNG, JPEG, WebP, BMP, or GIF.");
       }
-      const name = agentImageName(url, type);
+      const name = agentImageName(resolved, type);
       return new File([blob], name, { type: type || "image/png" });
     }
 
@@ -2365,13 +2373,13 @@
         name: "vectorize_image",
         title: "Vectorize an image",
         description:
-          "Load an image into Rustorizer Studio and trace it into editable SVG on this device. Accepts an http(s), data:, or blob: URL; remote images must allow CORS. Uses the Native API when the page is served by rustorizer, otherwise the browser WebAssembly engine. Returns the palette, size, detected category, path counts, timing, a blob URL for the SVG, and the SVG markup when it is under 250 KB.",
+          "Load an image into Rustorizer Studio and trace it into editable SVG on this device. Accepts an http(s), data:, or blob: URL, or a path relative to this page; remote images must allow CORS. Uses the Native API when the page is served by rustorizer, otherwise the browser WebAssembly engine. Returns the palette, size, detected category, path counts, timing, a blob URL for the SVG, and the SVG markup when it is under 250 KB.",
         inputSchema: {
           type: "object",
           properties: {
             image_url: {
               type: "string",
-              description: "http(s), data:, or blob: URL of a PNG, JPEG, WebP, BMP, or GIF image. Remote servers must allow CORS.",
+              description: "http(s), data:, or blob: URL of a PNG, JPEG, WebP, BMP, or GIF image, or a path relative to this page. Remote servers must allow CORS.",
             },
             ...SETTINGS_SCHEMA,
           },
