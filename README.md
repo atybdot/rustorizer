@@ -135,6 +135,23 @@ Then open:
 - Website: <http://127.0.0.1:8080>
 - Studio (native `/v1/vectorize`): <http://127.0.0.1:8080/studio>
 
+### Agent tools (WebMCP)
+
+Studio registers image tools with the browser's WebMCP API (`navigator.modelContext.registerTool`, with
+`document.modelContext` and legacy `provideContext` as fallbacks) when the browser supports it. The same tools
+are exposed on `window.rustorizer` as `vectorize`, `revectorize`, `getState`, `getSvg`, `suggestPalettes`, and
+`clear` for agents that can run JavaScript:
+
+```js
+const out = await window.rustorizer.vectorize("https://example.com/logo.png", { preset: "clipart" });
+const { svg } = await window.rustorizer.getSvg();
+```
+
+The tools are `vectorize_image`, `revectorize`, `get_state`, `get_svg`, `suggest_palettes`, and `clear_image`.
+This works on the hosted site, a static deployment of `web/`, a Docker or Caddy self-host, and `rustorizer ui`.
+The image URL must be `http(s)`, `data:`, `blob:`, or a path relative to the Studio page. Remote servers must
+allow CORS. Input must be a raster image (PNG, JPEG, WebP, BMP, or GIF) up to 14 MB; SVG input is rejected.
+
 ## Self-hosting
 
 ### With Docker
