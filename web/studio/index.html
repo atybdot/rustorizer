@@ -356,6 +356,38 @@
       cursor: not-allowed;
     }
 
+    .copy-image-ic {
+      position: relative;
+      width: 14px;
+      height: 14px;
+      display: inline-grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+
+    .copy-image-ic svg {
+      position: absolute;
+      width: 14px;
+      height: 14px;
+      transition: opacity 0.16s ease, transform 0.16s ease;
+    }
+
+    .copy-image-btn .ic-check {
+      opacity: 0;
+      transform: scale(0.6);
+      color: var(--ok);
+    }
+
+    .copy-image-btn.copied .ic-copy {
+      opacity: 0;
+      transform: scale(0.6);
+    }
+
+    .copy-image-btn.copied .ic-check {
+      opacity: 1;
+      transform: scale(1);
+    }
+
     /* Quiet text links/tabs (no filled pills everywhere) */
     .text-tabs {
       display: inline-flex;
@@ -1050,6 +1082,15 @@
         padding: 0 14px;
       }
 
+      .copy-image-btn {
+        width: 36px;
+        padding: 0;
+      }
+
+      .copy-image-label {
+        display: none;
+      }
+
       select,
       input[type="number"] {
         height: 38px;
@@ -1154,6 +1195,20 @@
           </span>
         </button>
 
+        <button class="btn btn-secondary copy-image-btn" id="copyImageBtn" type="button" aria-label="Copy traced image" title="Copy image" disabled>
+          <span class="copy-image-ic" aria-hidden="true">
+            <svg class="ic-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+              stroke-linecap="round" stroke-linejoin="round">
+              <rect x="9" y="9" width="12" height="12" rx="2.5"></rect>
+              <path d="M5 15V5.5A2.5 2.5 0 0 1 7.5 3H15"></path>
+            </svg>
+            <svg class="ic-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
+              stroke-linecap="round" stroke-linejoin="round">
+              <path d="M20 6 9 17l-5-5"></path>
+            </svg>
+          </span>
+          <span class="copy-image-label" id="copyImageLabel">Copy image</span>
+        </button>
         <button class="btn btn-secondary" id="downloadBtn" type="button" disabled>Download</button>
         <button class="btn btn-primary" id="runBtn" type="button" disabled>Run</button>
       </div>
@@ -1727,6 +1782,11 @@
         el("svgCode").textContent = doc.svg;
         el("copyBtn").disabled = false;
         el("copyBtn").classList.remove("copied");
+        el("copyImageBtn").disabled = false;
+        el("copyImageBtn").classList.remove("copied");
+        el("copyImageBtn").setAttribute("aria-label", "Copy traced image");
+        el("copyImageBtn").title = "Copy image";
+        el("copyImageLabel").textContent = "Copy image";
         el("downloadBtn").disabled = false;
 
         const sw = el("swatchList");
@@ -1750,6 +1810,7 @@
         state.lastError = message;
         el("svgCode").textContent = "Error: " + message;
         el("copyBtn").disabled = true;
+        el("copyImageBtn").disabled = true;
       } finally {
         clearInterval(loadTimer);
         if (seq === state.traceSeq) {
@@ -1888,6 +1949,74 @@
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     });
+    function loadSvgImage(svg) {
+      return new Promise((resolve, reject) => {
+        const blob = new Blob([svg], { type: "image/svg+xml;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const image = new Image();
+        image.addEventListener("load", () => {
+          URL.revokeObjectURL(url);
+          resolve(image);
+        }, { once: true });
+        image.addEventListener("error", () => {
+          URL.revokeObjectURL(url);
+          reject(new Error("The traced SVG could not be rendered."));
+        }, { once: true });
+        image.src = url;
+      });
+    }
+
+    async function svgToPngBlob(svg, width, height) {
+      const image = await loadSvgImage(svg);
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(width));
+      canvas.height = Math.max(1, Math.round(height));
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("This browser could not open a drawing surface.");
+      ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+      return new Promise((resolve, reject) => {
+        canvas.toBlob((blob) => {
+          if (blob) resolve(blob);
+          else reject(new Error("The traced image could not be encoded as PNG."));
+        }, "image/png");
+      });
+    }
+
+    let copyImageTimer = null;
+    el("copyImageBtn").addEventListener("click", async () => {
+      if (!state.lastSvg || !state.lastResult) return;
+      const btn = el("copyImageBtn");
+      const label = el("copyImageLabel");
+      clearTimeout(copyImageTimer);
+      btn.title = "Copy image";
+      btn.classList.remove("copied");
+      label.textContent = "Copy image";
+      btn.setAttribute("aria-label", "Copy traced image");
+      try {
+        if (typeof ClipboardItem === "undefined" || !navigator.clipboard || !navigator.clipboard.write) {
+          throw new Error("This browser cannot copy images. Download instead.");
+        }
+        const doc = state.lastResult.document || {};
+        const width = doc.width || state.imageWidth || 1;
+        const height = doc.height || state.imageHeight || 1;
+        // Safari needs the ClipboardItem created during the click, so pass the PNG promise.
+        const png = svgToPngBlob(state.lastSvg, width, height);
+        await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
+        await png;
+        btn.classList.add("copied");
+        btn.setAttribute("aria-label", "Image copied");
+        label.textContent = "Copied";
+        copyImageTimer = setTimeout(() => {
+          btn.classList.remove("copied");
+          btn.setAttribute("aria-label", "Copy traced image");
+          label.textContent = "Copy image";
+        }, 1600);
+      } catch (err) {
+        btn.title = err && err.message ? err.message : "Copy failed.";
+        console.warn("Copy image failed:", err);
+      }
+    });
+
     let copyTimer = null;
     el("copyBtn").addEventListener("click", async () => {
       if (!state.lastSvg) return;
@@ -2314,6 +2443,12 @@
       el("runBtn").disabled = true;
       el("palBtn").disabled = true;
       el("copyBtn").disabled = true;
+      el("copyImageBtn").disabled = true;
+      el("copyImageBtn").classList.remove("copied");
+      el("copyImageBtn").setAttribute("aria-label", "Copy traced image");
+      el("copyImageBtn").title = "Copy image";
+      el("copyImageLabel").textContent = "Copy image";
+      clearTimeout(copyImageTimer);
       el("downloadBtn").disabled = true;
       el("clearCustomPalBtn").disabled = true;
     }
